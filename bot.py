@@ -2,207 +2,216 @@ import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+BASE = "https://turk-dl.org"
 SEEN_FILE = Path("seen.json")
-SOURCES_FILE = Path("sources.json")
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; FilmAlertBot/2.0)"}
-SESSION = requests.Session()
-SESSION.headers.update(HEADERS)
+SITE_BASELINE_FILE = Path("turkdl_baseline.json")
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CinemaAlertBot/3.0)"}
+session = requests.Session()
+session.headers.update(HEADERS)
 
-# These phrases are only heuristics. They do not prove that a title is legally
-# available or that every post describes an actual release.
-RELEASE_TERMS = (
-    "منتشر شد", "قرار گرفت", "انتشار", "قسمت جدید", "قسمت", "فصل جدید",
-    "دانلود", "دوبله فارسی", "پخش شد", "اکران آنلاین"
-)
-UPCOMING_TERMS = (
-    "به زودی", "به‌زودی", "تریلر", "پیش نمایش", "پیش‌نمایش",
-    "در دست تولید", "در حال تولید", "به زودی منتشر"
-)
-MEDIA_TERMS = ("فیلم", "سریال", "قسمت", "فصل", "movie", "series", "episode")
+# ZarFilm remains a public Telegram preview source; TurkDL is checked on its website.
+SOURCES = [
+    {"name": "زرفیلم", "type": "telegram", "channel": "zarfilmzz"},
+    {"name": "TurkDL", "type": "website"},
+]
 
+LISTING_PAGES = [
+    BASE + "/",
+    BASE + "/?is_category=&s=&type=film",
+    BASE + "/?is_category=&s=&type=series",
+]
 
-def telegram_send(text, photo_url=None):
-    """Send a Telegram notification. Fall back to text if photo sending fails."""
-    base = f"https://api.telegram.org/bot{TOKEN}/"
-    if photo_url:
+def send_telegram(text, photo=None):
+    root = f"https://api.telegram.org/bot{TOKEN}/"
+    if photo:
         try:
-            response = SESSION.post(
-                base + "sendPhoto",
-                data={"chat_id": CHAT_ID, "photo": photo_url, "caption": text[:1024]},
-                timeout=30,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if payload.get("ok"):
+            r = session.post(root + "sendPhoto",
+                             data={"chat_id": CHAT_ID, "photo": photo, "caption": text[:1024]},
+                             timeout=30)
+            r.raise_for_status()
+            if r.json().get("ok"):
                 return
-        except requests.RequestException:
-            pass
-    response = SESSION.post(
-        base + "sendMessage",
-        data={
-            "chat_id": CHAT_ID,
-            "text": text[:4096],
-            "disable_web_page_preview": "true",
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    if not payload.get("ok"):
-        raise RuntimeError(f"Telegram API error: {payload}")
+        except Exception as exc:
+            print(f"Photo send fallback: {exc}")
+    r = session.post(root + "sendMessage",
+                     data={"chat_id": CHAT_ID, "text": text[:4096],
+                           "disable_web_page_preview": "true"}, timeout=30)
+    r.raise_for_status()
+    if not r.json().get("ok"):
+        raise RuntimeError(r.text)
 
 
-def fetch_channel_posts(channel, limit=30):
-    """Read the publicly accessible Telegram preview page for a channel."""
-    url = f"https://t.me/s/{channel}"
-    response = SESSION.get(url, timeout=35)
-    response.raise_for_status()
-    soup = BeautifulSoup(response.text, "html.parser")
-    posts = []
+def clean_text(value):
+    return re.sub(r"\s+", " ", value or "").strip()
 
-    for node in soup.select(".tgme_widget_message")[-limit:]:
-        post_id = node.get("data-post")
+
+def parse_telegram_channel(channel):
+    r = session.get(f"https://t.me/s/{channel}", timeout=35)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    result = []
+    for node in soup.select(".tgme_widget_message")[-30:]:
+        pid = node.get("data-post")
         body = node.select_one(".tgme_widget_message_text")
-        if not post_id or body is None:
+        if not pid or not body:
+            continue
+        date = node.select_one(".tgme_widget_message_date")
+        link = date.get("href") if date else f"https://t.me/{pid}"
+        result.append({"id": pid, "title": clean_text(body.get_text(" ", strip=True))[:180],
+                       "text": body.get_text("\n", strip=True), "url": link, "photo": None})
+    return result
+
+
+def likely_release_post(text):
+    low = text.lower()
+    if any(x in low for x in ("ربات", "رباط", "عضو کانال", "اینستاگرام", "کد تخفیف")):
+        return False
+    if not any(x in low for x in ("منتشر شد", "قرار گرفت", "قسمت", "فصل", "دوبله", "فیلم", "سریال")):
+        return False
+    return True
+
+
+def extract_site_items():
+    found = {}
+    for page_url in LISTING_PAGES:
+        try:
+            response = session.get(page_url, timeout=40)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, "html.parser")
+        except Exception as exc:
+            print(f"TurkDL listing error {page_url}: {exc}")
             continue
 
-        date_link = node.select_one(".tgme_widget_message_date")
-        post_url = date_link.get("href") if date_link else f"https://t.me/{post_id}"
+        for a in soup.find_all("a", href=True):
+            title = clean_text(a.get_text(" ", strip=True))
+            href = urljoin(page_url, a["href"])
+            parsed = urlparse(href)
+            if parsed.netloc not in ("turk-dl.org", "www.turk-dl.org"):
+                continue
+            if not title or len(title) < 5:
+                continue
+            if not re.search(r"(دانلود\s+(فیلم|سریال)|دانلود\s+.*\s+\d{4}|ادامه و دانلود)", title, re.I):
+                continue
+            if any(x in title for x in ("ادامه و دانلود", "بیشتر", "صفحه اصلی")):
+                continue
 
-        photo_url = None
-        photo_node = node.select_one(".tgme_widget_message_photo_wrap")
-        if photo_node:
-            style = photo_node.get("style", "")
-            match = re.search(r"url\(['\"]?(.*?)['\"]?\)", style)
-            if match:
-                photo_url = urljoin("https://t.me", match.group(1))
+            # Prefer the nearest card-like parent containing useful metadata.
+            card = a
+            for _ in range(5):
+                if card.parent and len(clean_text(card.parent.get_text(" ", strip=True))) > 100:
+                    card = card.parent
+                    break
+                if card.parent:
+                    card = card.parent
+            card_text = clean_text(card.get_text(" ", strip=True))
+            image = card.find("img")
+            photo = None
+            if image:
+                photo = image.get("data-src") or image.get("src")
+                if photo:
+                    photo = urljoin(page_url, photo)
 
-        posts.append({
-            "id": post_id,
-            "text": body.get_text("\n", strip=True),
-            "url": post_url,
-            "photo": photo_url,
-        })
-    return posts
-
-
-def is_probable_release(text):
-    normalized = re.sub(r"\s+", " ", text).lower()
-    if any(term in normalized for term in UPCOMING_TERMS):
-        return False
-    has_release_signal = any(term in normalized for term in RELEASE_TERMS)
-    has_media_signal = any(term in normalized for term in MEDIA_TERMS)
-    return has_release_signal and has_media_signal
-
-
-def extract_details(text):
-    def first(pattern):
-        match = re.search(pattern, text, re.IGNORECASE)
-        return match.group(1).strip() if match else ""
-
-    genre = first(r"(?:ژانر)\s*[:：]\s*([^\n\r]+)")
-    year = first(r"\b((?:19|20)\d{2})\b")
-    quality_matches = re.findall(
-        r"\b(?:2160p|1080p|720p|480p|4K|BluRay|WEB-DL|WEBRip)\b",
-        text, re.IGNORECASE
-    )
-    quality = ", ".join(dict.fromkeys(quality_matches))
-    episode = first(
-        r"(قسمت\s*[\d۰-۹]+(?:\s*(?:و|,|-)\s*[\d۰-۹]+)?"
-        r"(?:\s*فصل\s*[\d۰-۹]+)?)"
-    )
-
-    tags = []
-    lower = text.lower()
-    if any(word in lower for word in ("ترکی", "ترک", "turkish", "turkey")):
-        tags.append("ترکی")
-    if any(word in lower for word in ("هندی", "هند", "indian", "india", "bollywood")):
-        tags.append("هندی")
-    if any(word in lower for word in ("دوبله فارسی", "دوبله", "دوبله شده")):
-        tags.append("دوبله فارسی")
-    elif "زیرنویس" in text:
-        tags.append("زیرنویس فارسی")
-    if any(word in text for word in ("قسمت", "فصل", "سریال")):
-        tags.append("سریال/قسمت")
-    elif "فیلم" in text or "movie" in lower:
-        tags.append("فیلم")
-
-    return genre, year, quality, episode, "، ".join(tags) or "اثر جدید"
+            # Use canonical item URL as stable identity; never use direct file links.
+            key = href.split("#")[0].rstrip("/")
+            found[key] = {
+                "id": key,
+                "title": re.sub(r"^دانلود\s+", "", title, flags=re.I)[:200],
+                "text": card_text[:1800],
+                "url": key,
+                "photo": photo,
+            }
+    return list(found.values())
 
 
-def notify(source_name, post):
-    text = post["text"]
-    genre, year, quality, episode, category = extract_details(text)
-    title = next((line.strip() for line in text.splitlines() if line.strip()), "اعلان تازه")
-    title = title[:180]
-
-    lines = [
-        "🎬 اعلان احتمالی انتشار تازه",
-        f"عنوان/سطر اول پست: {title}",
-        f"دسته: {category}",
+def metadata_lines(item):
+    text = item.get("text", "")
+    lines = []
+    patterns = [
+        ("کشور", r"محصول کشور\s*([^\s،]+(?:\s+[^\s،]+)?)"),
+        ("کیفیت", r"\b(WebDL|WEB-DL|BluRay|HD cam|HDTV|WEBRip|1080p|720p|2160p)\b"),
+        ("سال", r"\b((?:19|20)\d{2})\b"),
+        ("امتیاز", r"\b(\d(?:\.\d)?/10)\b"),
     ]
-    if episode:
-        lines.append(f"قسمت: {episode}")
-    if genre:
-        lines.append(f"ژانرِ ذکرشده: {genre}")
-    if year:
-        lines.append(f"سالِ ذکرشده: {year}")
-    if quality:
-        lines.append(f"کیفیتِ ذکرشده: {quality}")
+    for label, pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            lines.append(f"{label}: {match.group(1)}")
+    if "دوبله فارسی" in text:
+        lines.append("دوبله فارسی: بله")
+    if "زیرنویس فارسی" in text:
+        lines.append("زیرنویس فارسی: بله")
+    # Keep genre-like labels only when visible in the site's card text.
+    known_genres = ("درام", "اکشن", "کمدی", "عاشقانه", "ترسناک", "جنایی",
+                    "معمایی", "هیجان انگیز", "فانتزی", "خانوادگی", "ماجراجویی")
+    genres = [g for g in known_genres if g in text]
+    if genres:
+        lines.append("ژانر: " + "، ".join(dict.fromkeys(genres)))
+    return lines
 
-    lines.extend([
-        f"منبع: {source_name}",
-        "توجه: این اعلان از متن پست تشخیص داده شده و نیازمند بررسی دستی است.",
-        "لینک دانلود ارسال نمی‌شود؛ مجازبودن آن مستقلاً تأیید نشده است.",
-        f"مشاهده پست: {post['url']}",
+
+def notify_site(item):
+    message = ["🎬 عنوان تازه/به‌روزشده در TurkDL", f"عنوان: {item['title']}"]
+    message.extend(metadata_lines(item))
+    message.extend([
+        "منبع: وب‌سایت TurkDL",
+        "اطلاعات فقط از متن قابل مشاهده صفحه استخراج شده؛ ممکن است کامل نباشد.",
+        "لینک مستقیم دانلود ارسال نمی‌شود؛ مجازبودن آن مستقلاً تأیید نشده است.",
+        f"صفحه اثر: {item['url']}",
     ])
-    telegram_send("\n".join(lines), post.get("photo"))
+    send_telegram("\n".join(message), item.get("photo"))
 
 
 def main():
-    sources = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
     seen = set(json.loads(SEEN_FILE.read_text(encoding="utf-8"))) if SEEN_FILE.exists() else set()
-    newly_seen = set()
-    notifications = 0
 
-    for source in sources:
-        name = source["name"]
-        channel = source["telegram_channel"]
-        try:
-            posts = fetch_channel_posts(channel)
-            print(f"{name}: fetched {len(posts)} public posts")
-        except Exception as exc:
-            print(f"Source error ({name}): {exc}")
-            continue
-
-        for post in posts:
-            key = f"{channel}:{post['id']}"
+    # TurkDL website: first successful scan creates a baseline to avoid flooding
+    # the user with the site's existing catalogue. Later runs alert on new URLs.
+    site_items = extract_site_items()
+    baseline_exists = SITE_BASELINE_FILE.exists()
+    site_ids = {f"turkdl:{item['id']}" for item in site_items}
+    if not baseline_exists and site_items:
+        seen.update(site_ids)
+        SITE_BASELINE_FILE.write_text(json.dumps({"initialized": True}, indent=2), encoding="utf-8")
+        print(f"TurkDL baseline saved ({len(site_items)} existing catalogue items); no initial flood.")
+    elif baseline_exists:
+        for item in site_items:
+            key = f"turkdl:{item['id']}"
             if key in seen:
                 continue
-            newly_seen.add(key)
-            if is_probable_release(post["text"]):
-                try:
-                    notify(name, post)
-                    notifications += 1
-                except Exception as exc:
-                    print(f"Notification error ({key}): {exc}")
+            try:
+                notify_site(item)
+                seen.add(key)
+            except Exception as exc:
+                print(f"TurkDL notify error {item['url']}: {exc}")
 
-    seen.update(newly_seen)
-    SEEN_FILE.write_text(
-        json.dumps(sorted(seen), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(
-        f"Finished: {len(sources)} sources, {len(newly_seen)} new posts recorded, "
-        f"{notifications} notifications sent."
-    )
+    # ZarFilm Telegram preview remains enabled, with simple ad filtering.
+    try:
+        posts = parse_telegram_channel("zarfilmzz")
+        for post in posts:
+            key = f"zarfilmzz:{post['id']}"
+            if key in seen:
+                continue
+            if likely_release_post(post["text"]):
+                send_telegram(
+                    "🎬 اعلان تازه از زرفیلم\n"
+                    f"{post['title']}\n"
+                    "توجه: این اعلان بر اساس متن پست است و نیازمند بررسی دستی است.\n"
+                    "لینک دانلود غیررسمی ارسال نمی‌شود.\n"
+                    f"مشاهده پست: {post['url']}"
+                )
+            seen.add(key)
+    except Exception as exc:
+        print(f"ZarFilm source error: {exc}")
+
+    SEEN_FILE.write_text(json.dumps(sorted(seen), ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Finished. TurkDL listing items: {len(site_items)}; total saved IDs: {len(seen)}")
 
 
 if __name__ == "__main__":
